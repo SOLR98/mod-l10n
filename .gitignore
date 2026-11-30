@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.bak
+*.bak[0-9]*
+*.l10n.tmp
+翻译包/
+lang_export/
+待翻译/
+*.ids
