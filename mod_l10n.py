@@ -147,26 +147,113 @@ def die(msg: str, code: int = 2) -> None:
     raise SystemExit(code)
 
 
-def parse_json(data: bytes, where: str) -> dict:
-    """严格解析语言 JSON：去 BOM、要求 UTF-8、要求 {str: str}。"""
+def _decode_lang_bytes(data: bytes, where: str) -> str:
+    """解码语言文件：UTF-8 优先，其次带 BOM 的 UTF-16，最后 UTF-16 无 BOM 猜测。"""
     if data.startswith(b"\xef\xbb\xbf"):
         data = data[3:]
     try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise L10nError(f"{where} 不是 UTF-8 编码（{exc}）") from exc
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return data.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    if b"\x00" in data[:200]:
+        for enc in ("utf-16-le", "utf-16-be"):
+            try:
+                text = data.decode(enc)
+                if "\x00" not in text:
+                    warn(f"{where}: 不是 UTF-8，已按 {enc} 读取")
+                    return text
+            except UnicodeDecodeError:
+                continue
+    raise L10nError(f"{where} 不是 UTF-8 / UTF-16 编码")
+
+
+def _repair_json_text(text: str) -> str:
+    """尽量修复不规范的 JSON：注释、尾逗号、字符串里的裸换行、单引号。"""
+    if '"' not in text and "'" in text:
+        text = text.replace("'", '"')
+    out: list[str] = []
+    i, n = 0, len(text)
+    in_str = escaped = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if escaped:
+                out.append(ch)
+                escaped = False
+            elif ch == "\\":
+                out.append(ch)
+                escaped = True
+            elif ch == '"':
+                out.append(ch)
+                in_str = False
+            elif ch in "\r\n\t":
+                out.append({ "\r": "", "\n": "\\n", "\t": "\\t" }[ch])
+            else:
+                out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        out.append(ch)
+        i += 1
+    fixed = "".join(out)
+    fixed = re.sub(r",(\s*[}\]])", r"\1", fixed)
+    return fixed
+
+
+def parse_json(data: bytes, where: str, *, lenient: bool = True) -> dict:
+    """解析语言 JSON：去 BOM / 兼容 UTF-16；不合法时尝试修复后重试。"""
+    text = _decode_lang_bytes(data, where)
     try:
         obj = json.loads(text)
     except json.JSONDecodeError as exc:
-        raise L10nError(
-            f"{where} JSON 语法错误：第 {exc.lineno} 行第 {exc.colno} 列 — {exc.msg}"
-        ) from exc
+        if not lenient:
+            raise L10nError(
+                f"{where} JSON 语法错误：第 {exc.lineno} 行第 {exc.colno} 列 — {exc.msg}"
+            ) from exc
+        fixed = _repair_json_text(text)
+        if fixed == text:
+            raise L10nError(
+                f"{where} JSON 语法错误：第 {exc.lineno} 行第 {exc.colno} 列 — {exc.msg}"
+            ) from exc
+        try:
+            obj = json.loads(fixed)
+        except json.JSONDecodeError:
+            raise L10nError(
+                f"{where} JSON 语法错误（容错后仍失败）：第 {exc.lineno} 行第 {exc.colno} 列 — {exc.msg}"
+            ) from exc
+        warn(f"{where}: JSON 不规范（注释/尾逗号/裸换行/单引号），已容错解析")
     if not isinstance(obj, dict):
         raise L10nError(f"{where} 顶层必须是 JSON 对象")
     bad = [k for k, v in obj.items() if not isinstance(v, str)]
     if bad:
         raise L10nError(f"{where} 有 {len(bad)} 个值不是字符串，例如 {bad[:3]}")
     return obj
+
+
+def try_parse_json(data: bytes, where: str) -> dict | None:
+    """解析失败就返回 None 并警告，调用方可以跳过这一份继续处理别的。"""
+    try:
+        return parse_json(data, where)
+    except L10nError as exc:
+        warn(f"{exc}（已跳过这一份）")
+        return None
 
 
 def dump_json(obj: dict) -> bytes:
@@ -700,18 +787,19 @@ def render_values(
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-def render_bundle(mods: list[dict], locale: str) -> bytes:
+def render_bundle(mods: list[dict], locale: str, source_locale: str = "en_us") -> bytes:
     """把所有 jar 的待译条目打成一个 JSON，方便提交到网页翻译。"""
     total = sum(len(m["entries"]) for m in mods)
     obj = {
         "tool": "mod_l10n",
         "version": 1,
         "locale": locale,
+        "source": source_locale,
         "created": time.strftime("%Y-%m-%d %H:%M"),
         "root": str(Path.cwd()),
         "count": total,
         "instructions": (
-            "只翻译每个 entries[].text 为简体中文；"
+            f"只翻译每个 entries[].text 为目标语言（{locale}）；"
             "jar / namespace / id 不要改，条数不要动；"
             "%s、%d、{0}、%1$s 等占位符原样保留；\\n 表示换行。"
         ),
@@ -1253,7 +1341,10 @@ def cmd_export(args: argparse.Namespace) -> int:
             src = t.get(ns, args.source_locale)
             if src is None:
                 continue
-            pairs = parse_json(src.read(), src.label)
+            raw_src = src.read()
+            pairs = try_parse_json(raw_src, src.label)
+            if pairs is None:
+                continue
             title = ns
             if t.kind == "zip":
                 with zipfile.ZipFile(t.path) as zf:
@@ -1264,7 +1355,9 @@ def cmd_export(args: argparse.Namespace) -> int:
             if args.missing:
                 existing = t.get(ns, args.target_locale)
                 if existing is not None:
-                    done = parse_json(existing.read(), existing.label)
+                    done = try_parse_json(existing.read(), existing.label)
+                    if done is None:
+                        warn(f"{t.title}: 现有 {args.target_locale} 读不了，按没有处理（会全量导出）")
                 else:
                     warn(f"{t.title}: {ns} 没有 {args.target_locale}，--missing 等同于全量")
 
@@ -1301,7 +1394,7 @@ def cmd_export(args: argparse.Namespace) -> int:
                     "jar": str(t.path),
                     "namespace": ns,
                     "count": len(indexed),
-                    "en_hash": hashlib.sha256(src.read()).hexdigest()[:12],
+                    "en_hash": hashlib.sha256(raw_src).hexdigest()[:12],
                     "entries": [{"id": i, "text": v} for i, _k, v in indexed],
                 })
                 keys_total += len(indexed)
@@ -1389,7 +1482,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         if dest.suffix.lower() != ".json":
             dest = dest / "翻译包.json"
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(render_bundle(bundle_mods, args.target_locale))
+        dest.write_bytes(render_bundle(bundle_mods, args.target_locale, args.source_locale))
         count = sum(len(m["entries"]) for m in bundle_mods)
         print(f"  {c('bundle', 'green')} {dest}  {len(bundle_mods)} 个模组 / {count} 条")
         ok(f"翻译包已生成：{dest}")
@@ -1450,7 +1543,7 @@ def _write_fs(tree: Target, ns: str, data: bytes, locale: str, dry_run: bool) ->
         print(f"  [dry] 将写入 {dest}")
         return True
     write_atomic(dest, data)
-    print(f"  {c('write', 'green')} {dest}  {len(parse_json(data, str(dest)))} 条")
+    print(f"  {c('write', 'green')} {dest}  {len(json.loads(data))} 条")
     return True
 
 
@@ -1463,6 +1556,9 @@ def _import_bundles(args: argparse.Namespace, bundles: list[tuple[Path, dict]]) 
     changed = errors = 0
     for path, data in bundles:
         print(c(path.name, "cyan"))
+        locale = args.target_locale or str(data.get("locale") or "") or "zh_cn"
+        src_locale = str(data.get("source") or "") or "en_us"
+        print(f"  语言：{src_locale} → {locale}")
         for mod in data.get("mods", []):
             jar_name = str(mod.get("jar", ""))
             ns = str(mod.get("namespace", ""))
@@ -1495,13 +1591,18 @@ def _import_bundles(args: argparse.Namespace, bundles: list[tuple[Path, dict]]) 
             try:
                 with zipfile.ZipFile(jar) as zf:
                     names = set(zf.namelist())
-                    en_name = f"assets/{ns}/lang/en_us.json"
+                    en_name = f"assets/{ns}/lang/{src_locale}.json"
+                    if en_name not in names and src_locale != "en_us":
+                        en_name = f"assets/{ns}/lang/en_us.json"
                     if en_name not in names:
-                        warn(f"{jar.name}: 没有 {en_name}，跳过")
+                        warn(f"{jar.name}: 没有 {ns} 的 {src_locale} 原文，跳过")
                         errors += 1
                         continue
                     en_bytes = zf.read(en_name)
-                    en = parse_json(en_bytes, en_name)
+                    en = try_parse_json(en_bytes, en_name)
+                    if en is None:
+                        errors += 1
+                        continue
                     order = list(en)
                     digest = hashlib.sha256(en_bytes).hexdigest()[:12]
                     if mod.get("en_hash") and mod["en_hash"] != digest:
@@ -1517,9 +1618,13 @@ def _import_bundles(args: argparse.Namespace, bundles: list[tuple[Path, dict]]) 
                             warn(f"{jar.name}: 编号 {idx} 超出范围（共 {len(order)} 条），跳过该条")
                             continue
                         pairs[order[idx - 1]] = str(e.get("text", ""))
-                    existing_name = f"assets/{ns}/lang/{args.target_locale}.json"
-                    existing = (parse_json(zf.read(existing_name), existing_name)
-                                if existing_name in names else None)
+                    existing_name = f"assets/{ns}/lang/{locale}.json"
+                    existing = None
+                    if existing_name in names:
+                        try:
+                            existing = parse_json(zf.read(existing_name), existing_name)
+                        except L10nError as exc:
+                            warn(f"{jar.name}: 现有 {locale} 读不了，按空处理（{exc}）")
                     incoming, dropped = _drop_untranslated(pairs, en, existing, args.skip_same)
                     if dropped:
                         print(f"  {c('[skip]', 'dim')} {jar.name}: 跳过 {dropped} 条与原文相同的")
@@ -1539,7 +1644,7 @@ def _import_bundles(args: argparse.Namespace, bundles: list[tuple[Path, dict]]) 
                 continue
 
             res = patch_jar(
-                jar, {ns: (out, path.name)}, args.target_locale,
+                jar, {ns: (out, path.name)}, locale,
                 dry_run=args.dry_run, backup=not args.no_backup,
                 strip_sig=not args.keep_signature, nested=args.nested, force=args.force,
             )
@@ -1576,6 +1681,8 @@ def cmd_import(args: argparse.Namespace) -> int:
                 bundles.append((p, obj))
     if bundles:
         return _import_bundles(args, bundles)
+    if args.target_locale is None:
+        args.target_locale = "zh_cn"
     stdin_texts: dict[str, Draft] = {}
     if any(str(p) == "-" for p in sources):
         stdin_texts = load_stdin_draft(args.namespace, ids_path)
@@ -1641,7 +1748,10 @@ def cmd_import(args: argparse.Namespace) -> int:
                 print(f"  {c('[skip]', 'dim')} {ns}（源码树里没有 {ns} 的 en_us.json）")
                 continue
             matched = True
-            en_pairs = parse_json(en.read(), en.label)
+            en_pairs = try_parse_json(en.read(), en.label)
+            if en_pairs is None:
+                errors += 1
+                continue
             try:
                 pairs = draft.resolve(en_pairs)
             except L10nError as exc:
@@ -1649,7 +1759,12 @@ def cmd_import(args: argparse.Namespace) -> int:
                 errors += 1
                 continue
             existing_item = tree.get(ns, args.target_locale)
-            existing = parse_json(existing_item.read(), existing_item.label) if existing_item else None
+            existing = None
+            if existing_item is not None:
+                try:
+                    existing = parse_json(existing_item.read(), existing_item.label)
+                except L10nError as exc:
+                    warn(f"{ns}: 现有 {args.target_locale} 读不了，按空处理（{exc}）")
             incoming, dropped = _drop_untranslated(pairs, en_pairs, existing, args.skip_same)
             if dropped:
                 print(f"  {c('[skip]', 'dim')} {ns}: 跳过 {dropped} 条与原文相同的（视为未翻译）")
@@ -1689,7 +1804,12 @@ def cmd_import(args: argparse.Namespace) -> int:
                 for ns in todo:
                     draft = texts[ns]
                     en_name = f"assets/{ns}/lang/en_us.json"
-                    en = parse_json(zf.read(en_name), en_name) if en_name in names else None
+                    en = None
+                    if en_name in names:
+                        en = try_parse_json(zf.read(en_name), f"{jar.title}:{en_name}")
+                        if en is None:
+                            errors += 1
+                            continue
                     try:
                         pairs = draft.resolve(en)
                     except L10nError as exc:
@@ -1697,7 +1817,12 @@ def cmd_import(args: argparse.Namespace) -> int:
                         errors += 1
                         continue
                     existing_name = f"assets/{ns}/lang/{args.target_locale}.json"
-                    existing = parse_json(zf.read(existing_name), existing_name) if existing_name in names else None
+                    existing = None
+                    if existing_name in names:
+                        try:
+                            existing = parse_json(zf.read(existing_name), f"{jar.title}:{existing_name}")
+                        except L10nError as exc:
+                            warn(f"{jar.title}: 现有 {args.target_locale} 读不了，按空处理（{exc}）")
                     incoming, dropped = _drop_untranslated(pairs, en, existing, args.skip_same)
                     if dropped:
                         print(f"  {c('[skip]', 'dim')} {ns}: 跳过 {dropped} 条与原文相同的（视为未翻译）")
@@ -1758,7 +1883,8 @@ def load_translations(source: Path, locale: str, namespace: str | None) -> dict[
 
     def add(ns: str, data: bytes, label: str, where: str) -> None:
         data = normalize_lang_bytes(data)
-        parse_json(data, where)
+        if try_parse_json(data, where) is None:
+            return
         if ns in result:
             raise L10nError(f"{ns} 的翻译出现了两次：{result[ns][1]} 与 {label}")
         result[ns] = (data, label)
@@ -1810,9 +1936,14 @@ def cmd_apply(args: argparse.Namespace) -> int:
         for ns, (data, label) in sorted(trans.items()):
             pairs = parse_json(data, label)
             en = tree.get(ns, "en_us")
-            en_pairs = parse_json(en.read(), en.label) if en else None
+            en_pairs = try_parse_json(en.read(), en.label) if en else None
             existing_item = tree.get(ns, args.locale)
-            existing = parse_json(existing_item.read(), existing_item.label) if existing_item else None
+            existing = None
+            if existing_item is not None:
+                try:
+                    existing = parse_json(existing_item.read(), existing_item.label)
+                except L10nError as exc:
+                    warn(f"{ns}: 现有 {args.locale} 读不了，按空处理（{exc}）")
             incoming, dropped = _drop_untranslated(pairs, en_pairs, existing, args.skip_same)
             if dropped:
                 print(f"  {c('[skip]', 'dim')} {ns}: 跳过 {dropped} 条与原文相同的（视为未翻译）")
@@ -1918,7 +2049,10 @@ def cmd_check(args: argparse.Namespace) -> int:
             if src_item is None:
                 warn(f"{ns}: 没有 en_us.json，无法对比")
                 continue
-            en = parse_json(src_item.read(), src_item.label)
+            en = try_parse_json(src_item.read(), src_item.label)
+            if en is None:
+                problems += 1
+                continue
             issues = compare_translation(ns, en, pairs)
             same = [k for k in en if k in pairs and pairs[k].strip() == en[k].strip() and pairs[k].strip()]
             touched = True
@@ -2160,7 +2294,8 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         p = sub.add_parser(name, help=hlp)
         p.add_argument("--dir", default=".", help="整合包根目录，默认当前目录")
-        p.add_argument("--target-locale", default="zh_cn")
+        p.add_argument("--target-locale", default=None, help="目标语言，默认 zh_cn / 读翻译包里的")
+        p.add_argument("--source-locale", default="en_us", help="原文语言，默认 en_us")
         if name == "autoapply":
             p.add_argument("--dry-run", action="store_true", help="只预演不写")
         p.set_defaults(func=func_)
@@ -2191,8 +2326,8 @@ def _export_namespace(base: Path, out: Path, args) -> argparse.Namespace:
         recursive=True,
         output=str(out),
         format="bundle",
-        source_locale="en_us",
-        target_locale=args.target_locale,
+        source_locale=getattr(args, "source_locale", "en_us") or "en_us",
+        target_locale=args.target_locale or "zh_cn",
         missing=True,
         chunk=0,
         dedupe=False,

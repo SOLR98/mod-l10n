@@ -6,6 +6,8 @@ Minecraft 模组语言文件汉化工具。一个 Python 脚本，零第三方�
 - **写回**：把译好的稿子按原文键顺序组装成合法 JSON，合并进已有的 `zh_cn.json`，写回 jar 或源码树（自动备份）
 - **打包**：把 `assets/<ns>/lang/zh_cn.json` 打成可直接放进 `resourcepacks/` 的资源包
 - **批量 / 给 agent 用**：整个 mods 目录一键导出导入，JSON 任务文件、stdin 管道、退出码约定
+- **多语言**：`--source-locale` / `--target-locale` 支持任意语言对，翻译包自带语言信息
+- **容错**：注释、尾逗号、裸换行、单引号、UTF-16 的语言 JSON 会自动修复；修不好只跳过那一份并告警，不中断整批
 
 ## 快速开始
 
