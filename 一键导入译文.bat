@@ -6,50 +6,45 @@ cd /d "%~dp0"
 set "PY=python"
 where py >nul 2>nul && set "PY=py -3"
 
-if not exist "翻译包\翻译包.json" (
-  echo [错误] 没找到 翻译包\翻译包.json
-  echo 请先运行「一键导出翻译包」，把 JSON 翻完放回原处。
+if not exist "mod_l10n.py" (
+  echo [ERROR] mod_l10n.py not found in this folder.
   pause
   exit /b 1
 )
-%PY% --version >nul 2>nul
+%PY% -c "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)" >nul 2>nul
 if errorlevel 1 (
-  echo [错误] 没找到 Python，请先安装 Python 3（安装时勾选 Add Python to PATH）。
+  echo [ERROR] Python 3.8+ not found.
+  echo Install Python 3 from https://www.python.org/downloads/
+  echo and tick "Add python.exe to PATH".
   pause
   exit /b 1
 )
 
-if not exist "mods" (
-  echo [错误] 找不到 mods 文件夹。
-  pause
-  exit /b 1
-)
-
-echo 先预演，不改任何文件……
-%PY% mod_l10n.py import "翻译包\翻译包.json" -o "mods" --dry-run
+echo Dry run, nothing will be changed ...
+%PY% mod_l10n.py autoapply --dry-run
 if errorlevel 1 (
   echo.
-  echo [失败] 预演不通过，jar 没有被修改。
+  echo [FAILED] Dry run failed. Nothing was changed.
   pause
   exit /b 1
 )
-
 echo.
-set /p OK=确认写入？会自动备份成 .bak（Y/N）: 
-if /i not "%OK%"=="Y" (
-  echo 已取消。
-  pause
-  exit /b 0
-)
+choice /c YN /n /m "Apply translations to mods now? [Y/N] "
+if errorlevel 2 goto cancelled
 
-%PY% mod_l10n.py import "翻译包\翻译包.json" -o "mods" -y
+%PY% mod_l10n.py autoapply
 if errorlevel 1 (
   echo.
-  echo [失败] 写入出错，请把上面的提示发给我。
+  echo [FAILED] See the message above.
   pause
   exit /b 1
 )
-
 echo.
-echo 完成！重启游戏即可看到中文。
+echo Done. Restart Minecraft to see the Chinese text.
 pause
+exit /b 0
+
+:cancelled
+echo Cancelled.
+pause
+exit /b 0

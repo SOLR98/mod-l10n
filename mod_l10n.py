@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
 # -*- coding: utf-8 -*-
 """mod_l10n.py — Minecraft 模组语言文件通用工具（源码树 / jar / 资源包）
 
@@ -2155,6 +2154,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--strict", action="store_true", help="把「与原文相同」也算作问题（退出码 1）")
     p.set_defaults(func=cmd_check)
 
+    for name, func_, hlp in (
+        ("autopack", cmd_autopack, "一键：扫描 ./mods 并导出 翻译包/翻译包.json"),
+        ("autoapply", cmd_autoapply, "一键：把 翻译包/翻译包.json 写回 ./mods"),
+    ):
+        p = sub.add_parser(name, help=hlp)
+        p.add_argument("--dir", default=".", help="整合包根目录，默认当前目录")
+        p.add_argument("--target-locale", default="zh_cn")
+        if name == "autoapply":
+            p.add_argument("--dry-run", action="store_true", help="只预演不写")
+        p.set_defaults(func=func_)
+
     p = sub.add_parser("status", help="批量看目录里每个 jar 的汉化进度")
     p.add_argument("targets", nargs="+", help="jar 目录 / jar / 源码目录")
     p.add_argument("-r", "--recursive", action="store_true")
@@ -2173,6 +2183,71 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_pack)
 
     return parser
+
+
+def _export_namespace(base: Path, out: Path, args) -> argparse.Namespace:
+    return argparse.Namespace(
+        targets=[str(base / "mods")],
+        recursive=True,
+        output=str(out),
+        format="bundle",
+        source_locale="en_us",
+        target_locale=args.target_locale,
+        missing=True,
+        chunk=0,
+        dedupe=False,
+        skip_trivial=False,
+        prompt=False,
+        overwrite=True,
+    )
+
+
+def _import_namespace(bundle: Path, base: Path, args) -> argparse.Namespace:
+    return argparse.Namespace(
+        translations=[str(bundle)],
+        output=[str(base / "mods")],
+        namespace=None,
+        ids=None,
+        target_locale=args.target_locale,
+        fill_missing=False,
+        keep_extra=False,
+        merge=True,
+        skip_same=True,
+        dry_run=args.dry_run,
+        no_backup=False,
+        keep_signature=False,
+        nested=False,
+        force=False,
+        yes=True,
+        recursive=True,
+        json=False,
+    )
+
+
+def cmd_autopack(args: argparse.Namespace) -> int:
+    """双击脚本调用：扫描 ./mods，导出 翻译包/翻译包.json。"""
+    base = Path(args.dir).expanduser().resolve()
+    mods = base / "mods"
+    if not mods.is_dir():
+        die(f"{base} 下没有 mods 文件夹；请把脚本、mod_l10n.py 和 mods 放在同一个目录")
+    out = base / "翻译包" / "翻译包.json"
+    code = cmd_export(_export_namespace(base, out, args))
+    if code == 0 and out.is_file():
+        print()
+        print(f"下一步：打开 {out}，把文件内容提交到网页翻译。")
+        print("翻完放回原处，再运行「一键导入译文」。")
+    return code
+
+
+def cmd_autoapply(args: argparse.Namespace) -> int:
+    """双击脚本调用：把 ./翻译包/翻译包.json 写回 ./mods。"""
+    base = Path(args.dir).expanduser().resolve()
+    bundle = base / "翻译包" / "翻译包.json"
+    if not bundle.is_file():
+        die(f"没找到 {bundle}；请先运行「一键导出翻译包」")
+    if not (base / "mods").is_dir():
+        die(f"{base} 下没有 mods 文件夹")
+    return cmd_import(_import_namespace(bundle, base, args))
 
 
 def main(argv: list[str] | None = None) -> int:
